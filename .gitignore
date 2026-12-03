@@ -18,3 +18,5 @@ env/
 # OS
 .DS_Store
 Thumbs.db
+
+acesso_rfid.db
