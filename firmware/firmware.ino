@@ -1,91 +1,116 @@
-#include <SPI.h>
-#include <MFRC522.h>
-#include <SoftwareSerial.h>
+#include "hardware.h"
 
-// Pinos do Leitor RFID RC522
-#define RST_PIN         9
-#define SS_PIN          10
+// Estados da Máquina de Estados Finitos (FSM)
+enum EstadoSistema {
+  ESTADO_AGUARDANDO_TAG,
+  ESTADO_AGUARDANDO_RESPOSTA,
+  ESTADO_ACESSO_PERMITIDO,
+  ESTADO_ACESSO_NEGADO,
+  ESTADO_EMERGENCIA
+};
 
-// Pinos dos LEDs de Feedback
-#define LED_VERDE       7
-#define LED_VERMELHO    6
+EstadoSistema estado_atual = ESTADO_AGUARDANDO_TAG;
+unsigned long tempo_inicio_estado = 0;
+unsigned long tempo_ultima_leitura = 0;
+unsigned long tempo_ultima_telemetria = 0;
+unsigned long tempo_pisca_emergencia = 0;
+bool led_emergencia_estado = false;
 
-// Comunicação Bluetooth HC-05 (RX no Arduino = Pino 2, TX no Arduino = Pino 3)
-SoftwareSerial bluetooth(2, 3);
-MFRC522 mfrc522(SS_PIN, RST_PIN);
+const unsigned long TEMPO_EXIBICAO_RESULTADO_MS = 2000UL;
+const unsigned long TIMEOUT_SERVIDOR_MS         = 3000UL;
+const unsigned long COOLDOWN_LEITURA_MS         = 1000UL;
+const unsigned long INTERVALO_TELEMETRIA_MS     = 2000UL;
+
+void transicionar_para(EstadoSistema novo_estado) {
+  estado_atual = novo_estado;
+  tempo_inicio_estado = millis();
+}
 
 void setup() {
-  Serial.begin(9600);
-  bluetooth.begin(9600);
-  
-  pinMode(LED_VERDE, OUTPUT);
-  pinMode(LED_VERMELHO, OUTPUT);
-  digitalWrite(LED_VERDE, LOW);
-  digitalWrite(LED_VERMELHO, LOW);
-
-  SPI.begin();
-  mfrc522.PCD_Init();
-  delay(50);
-
-  Serial.println(F("Sistema RFID + Bluetooth iniciado."));
-  mfrc522.PCD_DumpVersionToSerial();
+  hardware_init();
+  transicionar_para(ESTADO_AGUARDANDO_TAG);
 }
 
 void loop() {
-  // 1. Verifica se recebeu resposta do servidor Python via Bluetooth
-  if (bluetooth.available() > 0) {
-    char resposta = bluetooth.read();
+  unsigned long agora = millis();
 
-    if (resposta == '1' || resposta == 'S') {
-      // Acesso autorizado / Presença registrada
-      digitalWrite(LED_VERDE, HIGH);
-      digitalWrite(LED_VERMELHO, LOW);
-      delay(2000);
-      digitalWrite(LED_VERDE, LOW);
-    } 
-    else if (resposta == '0' || resposta == 'N') {
-      // Tag não cadastrada / Erro
-      digitalWrite(LED_VERMELHO, HIGH);
-      digitalWrite(LED_VERDE, LOW);
-      delay(2000);
-      digitalWrite(LED_VERMELHO, LOW);
+  // 1. Leitura contínua do ADC (10 bits) com filtro de média móvel e telemetria serial
+  int adc_filtrado = ler_adc_filtrado();
+  if (agora - tempo_ultima_telemetria >= INTERVALO_TELEMETRIA_MS) {
+    tempo_ultima_telemetria = agora;
+    enviar_telemetria_serial(adc_filtrado, converter_adc_para_volts(adc_filtrado));
+  }
+
+  // 2. Prioridade máxima: Interrupção externa de emergência (ISR - Pino 2)
+  if (emergencia_acionada && estado_atual != ESTADO_EMERGENCIA) {
+    atualizar_atuador_pwm(false, false);
+    set_led_verde(false);
+    Serial.println(F("!!! ALERTA: INTERRUPCAO DE EMERGENCIA ACIONADA !!!"));
+    transicionar_para(ESTADO_EMERGENCIA);
+  }
+
+  // 3. Máquina de Estados Finitos (FSM) não bloqueante
+  switch (estado_atual) {
+    case ESTADO_EMERGENCIA: {
+      if (agora - tempo_pisca_emergencia >= 250UL) {
+        tempo_pisca_emergencia = agora;
+        led_emergencia_estado = !led_emergencia_estado;
+        set_led_vermelho(led_emergencia_estado);
+      }
+
+      if (!emergencia_acionada) {
+        apagar_leds_status();
+        Serial.println(F("Emergencia normalizada. Retornando ao modo de espera."));
+        transicionar_para(ESTADO_AGUARDANDO_TAG);
+      }
+      break;
+    }
+
+    case ESTADO_AGUARDANDO_TAG: {
+      ler_resposta_servidor();
+      apagar_leds_status();
+      atualizar_atuador_pwm(true, true);
+
+      if (agora - tempo_ultima_leitura >= COOLDOWN_LEITURA_MS) {
+        String uid;
+        if (ler_e_enviar_uid(uid)) {
+          tempo_ultima_leitura = agora;
+          transicionar_para(ESTADO_AGUARDANDO_RESPOSTA);
+        }
+      }
+      break;
+    }
+
+    case ESTADO_AGUARDANDO_RESPOSTA: {
+      atualizar_atuador_pwm(false, true);
+
+      char resposta = ler_resposta_servidor();
+      if (resposta == '1' || resposta == 'S') {
+        atualizar_atuador_pwm(false, false);
+        set_led_vermelho(false);
+        set_led_verde(true);
+        transicionar_para(ESTADO_ACESSO_PERMITIDO);
+      } else if (resposta == '0' || resposta == 'N') {
+        atualizar_atuador_pwm(false, false);
+        set_led_verde(false);
+        set_led_vermelho(true);
+        transicionar_para(ESTADO_ACESSO_NEGADO);
+      } else if (agora - tempo_inicio_estado >= TIMEOUT_SERVIDOR_MS) {
+        atualizar_atuador_pwm(false, false);
+        set_led_verde(false);
+        set_led_vermelho(true);
+        transicionar_para(ESTADO_ACESSO_NEGADO);
+      }
+      break;
+    }
+
+    case ESTADO_ACESSO_PERMITIDO:
+    case ESTADO_ACESSO_NEGADO: {
+      if (agora - tempo_inicio_estado >= TEMPO_EXIBICAO_RESULTADO_MS) {
+        apagar_leds_status();
+        transicionar_para(ESTADO_AGUARDANDO_TAG);
+      }
+      break;
     }
   }
-
-  // 2. Aguarda aproximação de um novo cartão/tag RFID
-  if (!mfrc522.PICC_IsNewCardPresent()) {
-    return;
-  }
-
-  if (!mfrc522.PICC_ReadCardSerial()) {
-    return;
-  }
-
-  // Monta a string do UID em hexadecimal (ex: A1 B2 C3 D4)
-  String uidString = "";
-  for (byte i = 0; i < mfrc522.uid.size; i++) {
-    if (mfrc522.uid.uidByte[i] < 0x10) {
-      uidString += "0";
-    }
-    uidString += String(mfrc522.uid.uidByte[i], HEX);
-    if (i < mfrc522.uid.size - 1) {
-      uidString += " ";
-    }
-  }
-  uidString.toUpperCase();
-
-  // Envia o UID tanto para o Monitor Serial (debug) quanto para o HC-05
-  Serial.print(F("UID lido: "));
-  Serial.println(uidString);
-  bluetooth.println(uidString);
-
-  // Pisca rápido o LED verde como feedback imediato de leitura física
-  digitalWrite(LED_VERDE, HIGH);
-  delay(150);
-  digitalWrite(LED_VERDE, LOW);
-
-  // Encerra comunicação com a tag atual e evita leituras duplicadas seguidas
-  mfrc522.PICC_HaltA();
-  mfrc522.PCD_StopCrypto1();
-  delay(1000);
 }
